@@ -22,7 +22,9 @@ options:
         - A data structure to be sent into the settings endpoint
       type: dict
       required: True
-extends_documentation_fragment: ansible.platform.auth
+extends_documentation_fragment:
+- ansible.platform.auth
+- ansible.platform.remote_execution
 """
 
 EXAMPLES = """

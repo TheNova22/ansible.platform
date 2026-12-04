@@ -30,6 +30,9 @@ class ActionModule(BaseResourceActionPlugin):
     def run(self, tmp=None, task_vars=None):
         result = {}
         try:
+            target_result = self._run_target_module_if_requested(tmp, task_vars)
+            if target_result is not None:
+                return target_result
             prepared = self._prepare_action(tmp, task_vars)
             result = prepared["result"]
             validated_params = prepared["validated_params"]

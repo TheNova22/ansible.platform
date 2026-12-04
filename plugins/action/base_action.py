@@ -351,6 +351,8 @@ class BaseResourceActionPlugin(ActionBase):
             "aap_ca_bundle",
             "gateway_ca_bundle",
             "ansible_platform_ca_bundle",
+            "aap_target_ca_bundle",
+            "execution_location",
         }
     )
     _ANSIBLE_DIRECTIVES = frozenset({"state", "new_name"})
@@ -692,15 +694,7 @@ class BaseResourceActionPlugin(ActionBase):
         # Collect task-level environment vars (e.g. SSL_CERT_FILE, REQUESTS_CA_BUNDLE, proxy
         # settings) and inventory aap_ca_bundle BEFORE dispatching so they reach the manager
         # subprocess regardless of which connection mode is in use (local, http-direct, http-persistent).
-        task_env: dict = {}
-        for _env_block in self._task.environment or []:
-            if isinstance(_env_block, dict):
-                try:
-                    _resolved = self._templar.template(_env_block)
-                    if isinstance(_resolved, dict):
-                        task_env.update(_resolved)
-                except Exception as _env_err:
-                    self._display.vvvv(f"Could not resolve task environment block: {_env_err}")
+        task_env = self._get_task_environment()
         if task_env:
             self._display.vvvv(f"Forwarding {len(task_env)} task-level env var(s) to manager: {list(task_env.keys())}")
 
@@ -739,6 +733,74 @@ class BaseResourceActionPlugin(ActionBase):
                 pass
 
             raise
+
+    def _get_task_environment(self) -> dict:
+        """Resolve task-level environment blocks for Gateway configuration."""
+        task_env: dict = {}
+        for _env_block in self._task.environment or []:
+            if isinstance(_env_block, dict):
+                try:
+                    _resolved = self._templar.template(_env_block)
+                    if isinstance(_resolved, dict):
+                        task_env.update(_resolved)
+                except Exception as _env_err:
+                    self._display.vvvv(f"Could not resolve task environment block: {_env_err}")
+        return task_env
+
+    def _run_target_module_if_requested(self, tmp=None, task_vars=None):
+        """Run the internal helper over SSH when target execution is selected."""
+        if self._task.args.get("execution_location", "controller") != "target":
+            return None
+
+        task_vars = task_vars or {}
+        super(BaseResourceActionPlugin, self).run(tmp, task_vars)
+        validated = self._validate_action_input()
+        transport = getattr(self._connection, "transport", None)
+        if transport not in {"ssh", "paramiko_ssh"}:
+            raise AnsibleError(
+                "execution_location=target requires an SSH connection to the managed Gateway host; "
+                f"the active connection is '{transport}'"
+            )
+
+        from ansible_collections.ansible.platform.plugins.plugin_utils.platform.config import extract_gateway_config
+
+        task_env = self._get_task_environment()
+        gateway_config = extract_gateway_config(
+            task_args=self._task.args,
+            host_vars=task_vars,
+            environment=ChainMap(task_env, os.environ),
+        )
+        excluded = self._AUTH_PARAMS
+        resource_data = {key: value for key, value in validated.validated_params.items() if key not in excluded}
+        provided_fields = set(self._task.args)
+        for option, option_spec in validated.argspec.get("argument_spec", {}).items():
+            if any(alias in provided_fields for alias in option_spec.get("aliases", [])):
+                provided_fields.add(option)
+
+        module_args = {
+            "resource": self.MODULE_NAME,
+            "resource_data": resource_data,
+            "provided_fields": sorted(provided_fields),
+            "gateway_hostname": gateway_config.base_url,
+            "gateway_username": gateway_config.username,
+            "gateway_password": gateway_config.password,
+            "gateway_token": gateway_config.oauth_token,
+            "gateway_validate_certs": gateway_config.verify_ssl,
+            "gateway_request_timeout": gateway_config.request_timeout,
+            "aap_target_ca_bundle": validated.validated_params.get("aap_target_ca_bundle"),
+            "aap_max_retries": gateway_config.max_retries,
+            "aap_retry_backoff_factor": gateway_config.retry_backoff_factor,
+        }
+        remote_result = self._execute_module(
+            module_name="ansible.platform.gateway_resource",
+            module_args=module_args,
+            tmp=tmp,
+            task_vars=task_vars,
+        )
+        remote_result.pop("invocation", None)
+        if validated.warnings:
+            remote_result.setdefault("warnings", []).extend(validated.warnings)
+        return remote_result
 
     # NOTE: _get_direct_client() method removed - now handled by connection plugin's get_client()
 
@@ -1438,6 +1500,9 @@ class BaseResourceActionPlugin(ActionBase):
         # not mask the original validation, documentation, or connection error.
         result = {}
         try:
+            target_result = self._run_target_module_if_requested(tmp, task_vars)
+            if target_result is not None:
+                return target_result
             prepared = self._prepare_action(tmp, task_vars)
             result = prepared["result"]
             argspec = prepared["argspec"]

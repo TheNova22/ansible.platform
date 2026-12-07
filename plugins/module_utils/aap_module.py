@@ -131,7 +131,12 @@ class AAPModule(AnsibleModule):
             self.params = direct_params
         else:
             super(AAPModule, self).__init__(argument_spec=full_argspec, **kwargs)
-        self.session = Request(cookies=CookieJar(), validate_certs=self.verify_ssl, timeout=self.request_timeout)
+        self.session = Request(
+            cookies=CookieJar(),
+            validate_certs=self.verify_ssl,
+            timeout=self.request_timeout,
+            ca_path=self.params.get("gateway_ca_path"),
+        )
 
         # Parameters specified on command line will override settings in any config
         for short_param, long_param in self.short_params.items():
@@ -359,12 +364,10 @@ class AAPModule(AnsibleModule):
                 self.fail_json(msg="The host sent back a server error ({1}): {0}. Please check the logs and try again later".format(url.path, he))
             # Sanity check: Did we fail to authenticate properly?  If so, fail out now; this is always a failure.
             elif he.code == 401:
-                self.fail_json(
-                    msg="Invalid {0} authentication credentials for url:{1} headers:{2} (HTTP 401).".format(self.product_name, url, self.session.headers)
-                )
+                self.fail_json(msg="Invalid {0} authentication credentials for url:{1} (HTTP 401).".format(self.product_name, url))
             # Sanity check: Did we get a forbidden response, which means that the user isn't allowed to do this? Report that.
             elif he.code == 403:
-                self.fail_json(msg="You don't have permission to {2} , {1} to {0} (HTTP 403).".format(url, method, self.session.headers))
+                self.fail_json(msg="You don't have permission to {1} {0} (HTTP 403).".format(url.path, method))
             # Sanity check: Did we get a 404 response?
             # Requests with primary keys will return a 404 if there is no response, and we want to consistently trap these.
             elif he.code == 404:

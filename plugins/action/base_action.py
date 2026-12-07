@@ -229,6 +229,7 @@ class BaseResourceActionPlugin(ActionBase):
     """
 
     MODULE_NAME = None  # Subclass must override
+    TARGET_MODULE_NAME = None
 
     # Action plugins in ansible.platform always target localhost (Gateway is
     # an HTTP API, connection is always local).  Ansible's fork-based async
@@ -351,9 +352,10 @@ class BaseResourceActionPlugin(ActionBase):
             "aap_ca_bundle",
             "gateway_ca_bundle",
             "ansible_platform_ca_bundle",
+            "aap_target_ca_bundle",
         }
     )
-    _ANSIBLE_DIRECTIVES = frozenset({"state", "new_name"})
+    _ANSIBLE_DIRECTIVES = frozenset({"state", "new_name", "execution_location"})
     _READ_ONLY_FIELDS = frozenset({"id", "created", "modified", "url"})
 
     # Class-level tracking of spawned manager processes
@@ -595,7 +597,9 @@ class BaseResourceActionPlugin(ActionBase):
         resource_data = {
             k: v
             for k, v in validated_params.items()
-            if k not in self._AUTH_PARAMS and (v is not None or (preserve_explicit_nulls and explicit_fields is not None and k in explicit_fields))
+            if k not in self._AUTH_PARAMS
+            and k != "execution_location"
+            and (v is not None or (preserve_explicit_nulls and explicit_fields is not None and k in explicit_fields))
         }
 
         for field, (msg, version) in self._DEPRECATED_FIELDS.items():
@@ -646,6 +650,71 @@ class BaseResourceActionPlugin(ActionBase):
         if getattr(self, "_preserve_explicit_nulls_for_update", False) and explicit_fields is not None:
             validated_params.update({key: None for key in explicit_fields if key in self._task.args and self._task.args[key] is None})
         return ValidatedActionInput(argspec=argspec, validated_params=validated_params, warnings=warnings)
+
+    def _run_target_module_if_requested(self, tmp: object = None, task_vars: Optional[dict] = None) -> Optional[dict]:
+        """Run this resource's target helper module when target execution is selected."""
+        task_vars = task_vars or {}
+        task_args = self._task.args if isinstance(self._task.args, dict) else {}
+        location = task_args.get("execution_location", task_vars.get("execution_location", "controller"))
+        if location != "target":
+            if isinstance(location, str) and location != "controller":
+                raise AnsibleError("execution_location must be either 'controller' or 'target'")
+            return None
+        target_module_name = self.TARGET_MODULE_NAME
+        if not target_module_name:
+            raise AnsibleError("Target execution is not implemented for ansible.platform.%s" % self.MODULE_NAME)
+
+        super(BaseResourceActionPlugin, self).run(tmp, task_vars)
+        self._task_vars = task_vars
+        transport = getattr(self._connection, "transport", None)
+        if transport not in {"ssh", "paramiko_ssh"}:
+            raise AnsibleError(
+                "execution_location=target requires an SSH connection to the managed Gateway host; "
+                "the active connection is '%s'" % transport
+            )
+
+        validated = self._validate_action_input()
+        task_environment = {}
+        for environment_block in self._task.environment or []:
+            if isinstance(environment_block, dict):
+                try:
+                    resolved = self._templar.template(environment_block)
+                    if isinstance(resolved, dict):
+                        task_environment.update(resolved)
+                except Exception as exc:
+                    self._display.vvvv("Could not resolve task environment block: %s" % exc)
+
+        from ansible_collections.ansible.platform.plugins.plugin_utils.platform.config import extract_gateway_config
+
+        gateway_config = extract_gateway_config(task_args=self._task.args, host_vars=task_vars, environment=ChainMap(task_environment, os.environ))
+        resource_args = {
+            key: value
+            for key, value in validated.validated_params.items()
+            if key not in self._AUTH_PARAMS and key != "execution_location" and value is not None
+        }
+        target_ca_bundle = validated.validated_params.get("aap_target_ca_bundle") or task_vars.get("aap_target_ca_bundle")
+        module_args = {
+            **resource_args,
+            "gateway_hostname": gateway_config.base_url,
+            "gateway_username": gateway_config.username,
+            "gateway_password": gateway_config.password,
+            "gateway_token": gateway_config.oauth_token,
+            "gateway_validate_certs": gateway_config.verify_ssl,
+            "gateway_ca_bundle": target_ca_bundle,
+            "gateway_request_timeout": gateway_config.request_timeout,
+            "gateway_max_retries": gateway_config.max_retries,
+            "gateway_retry_backoff_factor": gateway_config.retry_backoff_factor,
+        }
+        remote_result = self._execute_module(
+            module_name=target_module_name,
+            module_args=module_args,
+            tmp=tmp,
+            task_vars=task_vars,
+        )
+        remote_result.pop("invocation", None)
+        if validated.warnings:
+            remote_result.setdefault("warnings", []).extend(validated.warnings)
+        return remote_result
 
     def _explicit_list_items(self, field: str, validated_items: list[dict]) -> list[dict]:
         """Use validated values for the keys the caller supplied in each list item."""
@@ -1430,6 +1499,10 @@ class BaseResourceActionPlugin(ActionBase):
         Returns:
             dict: Ansible result dictionary
         """
+        target_result = self._run_target_module_if_requested(tmp, task_vars)
+        if target_result is not None:
+            return target_result
+
         if self.MODEL_CLASS is None:
             raise AnsibleError("%s must set MODEL_CLASS or override run()" % type(self).__name__)
 

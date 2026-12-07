@@ -19,6 +19,7 @@ import traceback
 from dataclasses import asdict
 
 from ansible_collections.ansible.platform.plugins.action.base_action import BaseResourceActionPlugin
+from ansible_collections.ansible.platform.plugins.module_utils.gateway_settings import build_settings_task_result
 from ansible_collections.ansible.platform.plugins.plugin_utils.ansible_models.settings import AnsibleSettings
 
 
@@ -26,8 +27,13 @@ class ActionModule(BaseResourceActionPlugin):
     """Action plugin for settings module."""
 
     MODULE_NAME = "settings"
+    TARGET_MODULE_NAME = "ansible.platform.platform_settings"
 
     def run(self, tmp=None, task_vars=None):
+        target_result = self._run_target_module_if_requested(tmp, task_vars)
+        if target_result is not None:
+            return target_result
+
         result = {}
         try:
             prepared = self._prepare_action(tmp, task_vars)
@@ -38,13 +44,7 @@ class ActionModule(BaseResourceActionPlugin):
             params = asdict(AnsibleSettings(settings=validated_params.get("settings") or {}))
             params["_platform_check_mode"] = self._task.check_mode
             sdk_result = manager.execute(operation="update", module_name=self.MODULE_NAME, ansible_data=params)
-            result.update(
-                {
-                    "changed": sdk_result["changed"],
-                    "failed": False,
-                    self.MODULE_NAME: {key: sdk_result[key] for key in ("settings", "old_values", "new_values", "changed")},
-                }
-            )
+            result.update(build_settings_task_result(sdk_result))
 
         except Exception as e:
             self._display.vvv("Error in settings action plugin: %s" % e)

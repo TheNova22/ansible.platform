@@ -1,0 +1,2 @@
+minor_changes:
+  - settings - add opt-in target-side execution through SSH for Gateway-local API calls.

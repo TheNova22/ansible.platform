@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Union
 
+from ansible_collections.ansible.platform.plugins.module_utils.gateway_settings import SETTINGS_ENDPOINT, build_settings_result, plan_settings_update
+
 from ....platform.base_transform import BaseTransformMixin
 from ....platform.types import EndpointOperation, SingletonMutationPlan, TransformContext
 
@@ -45,14 +47,14 @@ class SettingsTransformMixin_v1(BaseTransformMixin):
         # Only get/update are meaningful for the singleton settings resource.
         return {
             "get": EndpointOperation(
-                path="/api/gateway/v1/settings/all/",
+                path=SETTINGS_ENDPOINT,
                 method="GET",
                 fields=[],
                 required_for="find",
                 order=1,
             ),
             "update": EndpointOperation(
-                path="/api/gateway/v1/settings/all/",
+                path=SETTINGS_ENDPOINT,
                 method="PUT",
                 fields=["settings"],
                 required_for="update",
@@ -74,15 +76,9 @@ class SettingsTransformMixin_v1(BaseTransformMixin):
         """Compare only requested keys using the module's string comparison rule."""
         current_settings = current.get("settings") or {}
         requested = ansible_data.settings or {}
-        changes = {key: value for key, value in requested.items() if str(current_settings.get(key)) != str(value)}
-        result = {
-            "changed": bool(changes),
-            "old_values": {key: current_settings.get(key) for key in changes},
-            "new_values": changes,
-        }
-        if not changes or context.check_mode:
-            result["settings"] = current_settings
-        return SingletonMutationPlan(["update"] if changes else [], result, APISettings_v1(settings=changes))
+        plan = plan_settings_update(current_settings, requested)
+        result = build_settings_result(plan, current_settings, check_mode=context.check_mode)
+        return SingletonMutationPlan(["update"] if plan["changed"] else [], result, APISettings_v1(settings=plan["new_values"]))
 
     @classmethod
     def get_lookup_field(cls) -> str:

@@ -22,7 +22,9 @@ options:
         - A data structure to be sent into the settings endpoint
       type: dict
       required: True
-extends_documentation_fragment: ansible.platform.auth
+extends_documentation_fragment:
+- ansible.platform.auth
+- ansible.platform.remote_execution
 """
 
 EXAMPLES = """
@@ -34,6 +36,12 @@ EXAMPLES = """
       gateway_basic_auth_enabled: true/false
       gateway_proxy_url: https://localhost:9080
       gateway_proxy_url_ignore_cert: true/false
+
+- name: Configure settings from the managed Gateway host
+  ansible.platform.settings:
+    execution_location: target
+    aap_target_ca_bundle: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+    settings: {}
 
 - name: Configure JWT settings
   ansible.platform.settings:
